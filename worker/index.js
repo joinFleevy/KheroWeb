@@ -122,7 +122,7 @@ function makeBar(count, denom) {
 
 function formatPct(count, denom) {
   if (!denom || count <= 0) return '0%';
-  const raw = (count / denom) * 100;
+  const raw = Math.min(100, (count / denom) * 100);
   return (raw >= 10 ? raw.toFixed(0) : raw.toFixed(1).replace(/\.0$/, '')) + '%';
 }
 
@@ -133,24 +133,26 @@ function buildDashboardKeyboard(view, range) {
     ['30d', '30 يوم'],
     ['all', 'الكل']
   ];
+  const views = [
+    ['ov', '📊 ملخص'],
+    ['cv', '📈 التحويل'],
+    ['dt', '🎬 فيديو/FAQ']
+  ];
   const row1 = ranges.map(([key, label]) => ({
     text: range === key ? `● ${label}` : label,
     callback_data: `s:${view}:${key}`
   }));
-  const switchBtn =
-    view === 'ov'
-      ? { text: '🎬 الفيديو والأسئلة', callback_data: `s:dt:${range}` }
-      : { text: '📊 الملخص', callback_data: `s:ov:${range}` };
-  const row2 = [
-    switchBtn,
-    { text: '🔄 تحديث', callback_data: `s:${view}:${range}` }
-  ];
-  return { inline_keyboard: [row1, row2] };
+  const row2 = views.map(([key, label]) => ({
+    text: view === key ? `● ${label}` : label,
+    callback_data: `s:${key}:${range}`
+  }));
+  const row3 = [{ text: '🔄 تحديث', callback_data: `s:${view}:${range}` }];
+  return { inline_keyboard: [row1, row2, row3] };
 }
 
 function buildReplyKeyboard() {
   return {
-    keyboard: [[{ text: '📊 الإحصائيات' }]],
+    keyboard: [[{ text: '📊 الإحصائيات' }, { text: '📈 التحويل' }]],
     resize_keyboard: true,
     is_persistent: true
   };
@@ -160,7 +162,7 @@ async function queryStats(db, range) {
   const { hhmm, todayStartSec } = getAlgeriaTimeParts();
   const startSec = getRangeStartSec(range, todayStartSec);
 
-  const [byDetailRes, byEventRes, receiptUniqRes, deviceRes, sourceRes, countryRes] = await db.batch([
+  const [byDetailRes, byEventRes, receiptUniqRes, crossRes, deviceRes, sourceRes, countryRes] = await db.batch([
     db
       .prepare('SELECT event, detail, COUNT(*) AS total, COUNT(DISTINCT visitor_hash) AS uniq FROM events WHERE ts >= ?1 GROUP BY event, detail')
       .bind(startSec),
@@ -171,10 +173,19 @@ async function queryStats(db, range) {
       .prepare("SELECT COUNT(DISTINCT visitor_hash) AS uniq FROM events WHERE ts >= ?1 AND event IN ('SendReceiptWhatsApp', 'SendReceiptInstagram')")
       .bind(startSec),
     db
-      .prepare("SELECT device, COUNT(DISTINCT visitor_hash) AS uniq FROM events WHERE ts >= ?1 AND event = 'ViewContent' GROUP BY device")
+      .prepare(
+        "SELECT COALESCE(SUM(CASE WHEN has_vsl = 1 AND has_copy = 1 THEN 1 ELSE 0 END), 0) AS vsl_to_copy, COALESCE(SUM(CASE WHEN has_payjump = 1 AND has_copy = 1 THEN 1 ELSE 0 END), 0) AS payjump_to_copy, COALESCE(SUM(CASE WHEN has_copy = 1 AND has_receipt = 1 THEN 1 ELSE 0 END), 0) AS copy_to_receipt, COALESCE(SUM(CASE WHEN has_contact = 1 THEN 1 ELSE 0 END), 0) AS contact_uniq, COALESCE(SUM(CASE WHEN has_talk = 1 THEN 1 ELSE 0 END), 0) AS talk_uniq FROM (SELECT visitor_hash, MAX(CASE WHEN event = 'VSLPlay' THEN 1 ELSE 0 END) AS has_vsl, MAX(CASE WHEN event = 'PayJump' THEN 1 ELSE 0 END) AS has_payjump, MAX(CASE WHEN event = 'CopyPaymentID' THEN 1 ELSE 0 END) AS has_copy, MAX(CASE WHEN event IN ('SendReceiptWhatsApp', 'SendReceiptInstagram') THEN 1 ELSE 0 END) AS has_receipt, MAX(CASE WHEN event IN ('TalkFirstWhatsApp', 'TalkFirstInstagram') THEN 1 ELSE 0 END) AS has_talk, MAX(CASE WHEN event IN ('SendReceiptWhatsApp', 'SendReceiptInstagram', 'TalkFirstWhatsApp', 'TalkFirstInstagram') THEN 1 ELSE 0 END) AS has_contact FROM events WHERE ts >= ?1 GROUP BY visitor_hash)"
+      )
       .bind(startSec),
     db
-      .prepare("SELECT source, COUNT(DISTINCT visitor_hash) AS uniq FROM events WHERE ts >= ?1 AND event = 'ViewContent' GROUP BY source ORDER BY uniq DESC LIMIT 6")
+      .prepare(
+        "SELECT device, COUNT(DISTINCT CASE WHEN event = 'ViewContent' THEN visitor_hash END) AS uniq, COUNT(DISTINCT CASE WHEN event = 'CopyPaymentID' THEN visitor_hash END) AS copies, COUNT(DISTINCT CASE WHEN event IN ('SendReceiptWhatsApp', 'SendReceiptInstagram') THEN visitor_hash END) AS receipts FROM events WHERE ts >= ?1 GROUP BY device HAVING uniq > 0"
+      )
+      .bind(startSec),
+    db
+      .prepare(
+        "SELECT source, COUNT(DISTINCT CASE WHEN event = 'ViewContent' THEN visitor_hash END) AS uniq, COUNT(DISTINCT CASE WHEN event = 'CopyPaymentID' THEN visitor_hash END) AS copies, COUNT(DISTINCT CASE WHEN event IN ('SendReceiptWhatsApp', 'SendReceiptInstagram') THEN visitor_hash END) AS receipts FROM events WHERE ts >= ?1 GROUP BY source HAVING uniq > 0 ORDER BY uniq DESC LIMIT 6"
+      )
       .bind(startSec),
     db
       .prepare("SELECT country, COUNT(DISTINCT visitor_hash) AS uniq FROM events WHERE ts >= ?1 AND event = 'ViewContent' AND country != '' GROUP BY country ORDER BY uniq DESC LIMIT 5")
@@ -191,11 +202,19 @@ async function queryStats(db, range) {
     detMap.set(`${r.event}:${r.detail || ''}`, { total: Number(r.total) || 0, uniq: Number(r.uniq) || 0 });
   }
 
+  const cr = crossRes.results?.[0] || {};
   return {
     hhmm,
     evMap,
     detMap,
     receiptUniq: Number(receiptUniqRes.results?.[0]?.uniq) || 0,
+    cross: {
+      vslToCopy: Number(cr.vsl_to_copy) || 0,
+      payjumpToCopy: Number(cr.payjump_to_copy) || 0,
+      copyToReceipt: Number(cr.copy_to_receipt) || 0,
+      contactUniq: Number(cr.contact_uniq) || 0,
+      talkUniq: Number(cr.talk_uniq) || 0
+    },
     devices: deviceRes.results || [],
     sources: sourceRes.results || [],
     countries: countryRes.results || []
@@ -209,6 +228,7 @@ function getStat(map, key) {
 function renderDashboard(stats, view, range) {
   const rangeTitle = RANGE_LABELS[range] || RANGE_LABELS.today;
   const { hhmm, evMap, detMap, receiptUniq, devices, sources, countries } = stats;
+  const cross = stats.cross || { vslToCopy: 0, payjumpToCopy: 0, copyToReceipt: 0, contactUniq: 0, talkUniq: 0 };
   const views = getStat(evMap, 'ViewContent');
   const visitors = views.uniq;
   const totalVisits = views.total;
@@ -260,10 +280,21 @@ function renderDashboard(stats, view, range) {
   }
 
   let mobileUniq = 0;
+  let mobileCopies = 0;
+  let mobileReceipts = 0;
   let desktopUniq = 0;
+  let desktopCopies = 0;
+  let desktopReceipts = 0;
   for (const row of devices) {
-    if (row.device === 'desktop') desktopUniq += Number(row.uniq) || 0;
-    else mobileUniq += Number(row.uniq) || 0;
+    if (row.device === 'desktop') {
+      desktopUniq += Number(row.uniq) || 0;
+      desktopCopies += Number(row.copies) || 0;
+      desktopReceipts += Number(row.receipts) || 0;
+    } else {
+      mobileUniq += Number(row.uniq) || 0;
+      mobileCopies += Number(row.copies) || 0;
+      mobileReceipts += Number(row.receipts) || 0;
+    }
   }
   const devDenom = mobileUniq + desktopUniq;
   const mobilePct = devDenom ? formatPct(mobileUniq, devDenom) : '0%';
@@ -273,8 +304,56 @@ function renderDashboard(stats, view, range) {
   const payJump = getStat(evMap, 'PayJump').uniq;
   const copyTotal = getStat(evMap, 'CopyPaymentID');
 
+  if (view === 'cv') {
+    const sourceLines =
+      sources.length > 0
+        ? sources.slice(0, 5).map((s) => {
+            const u = Number(s.uniq) || 0;
+            const c = Number(s.copies) || 0;
+            const r = Number(s.receipts) || 0;
+            return `• ${escapeHtml(s.source)}: ${u} زائر ← نسخ <b>${formatPct(c, u)}</b> · وصل <b>${formatPct(r, u)}</b>`;
+          })
+        : ['• لا توجد بيانات بعد'];
+
+    const deviceLines =
+      devDenom > 0
+        ? [
+            `• موبايل: ${mobileUniq} زائر ← نسخ <b>${formatPct(mobileCopies, mobileUniq)}</b> · وصل <b>${formatPct(mobileReceipts, mobileUniq)}</b>`,
+            `• حاسوب: ${desktopUniq} زائر ← نسخ <b>${formatPct(desktopCopies, desktopUniq)}</b> · وصل <b>${formatPct(desktopReceipts, desktopUniq)}</b>`
+          ]
+        : ['• لا توجد بيانات بعد'];
+
+    const lines = [
+      `📈 <b>KheroWeb · معدلات التحويل</b> — ${rangeTitle}`,
+      '────────────────────────',
+      `🎯 <b>نسب التحويل من الزوار (${visitors} زائر):</b>`,
+      `• تشغيل الفيديو: <b>${formatPct(vslPlay, visitors)}</b> (${vslPlay})`,
+      `• ضغط «اشترك معانا»: <b>${formatPct(payJump, visitors)}</b> (${payJump})`,
+      `• نسخ رقم الدفع: <b>${formatPct(copyTotal.uniq, visitors)}</b> (${copyTotal.uniq})`,
+      `• ضغط إرسال الوصل: <b>${formatPct(receiptUniq, visitors)}</b> (${receiptUniq})`,
+      `• أي تواصل (وصل أو سؤال): <b>${formatPct(cross.contactUniq, visitors)}</b> (${cross.contactUniq})`,
+      '',
+      '🔀 <b>تحويل خطوة بخطوة:</b>',
+      `• شغّل الفيديو ← نسخ الدفع: <b>${formatPct(cross.vslToCopy, vslPlay)}</b> (${cross.vslToCopy}/${vslPlay})`,
+      `• ضغط اشترك ← نسخ الدفع: <b>${formatPct(cross.payjumpToCopy, payJump)}</b> (${cross.payjumpToCopy}/${payJump})`,
+      `• نسخ الدفع ← إرسال الوصل: <b>${formatPct(cross.copyToReceipt, copyTotal.uniq)}</b> (${cross.copyToReceipt}/${copyTotal.uniq})`,
+      '',
+      '📣 <b>التحويل حسب المصدر:</b>',
+      ...sourceLines,
+      '',
+      '📱 <b>التحويل حسب الجهاز:</b>',
+      ...deviceLines,
+      '',
+      '💡 <i>ملاحظة: الدفع يتم خارج الموقع (BaridiMob/RedotPay)، لذا «إرسال الوصل» هو أقرب مؤشر للمبيعات الفعلية.</i>',
+      '────────────────────────',
+      `🕒 آخر تحديث: ${hhmm} بتوقيت الجزائر`
+    ];
+    return { text: lines.join('\n'), reply_markup: buildDashboardKeyboard('cv', range) };
+  }
+
   const copyBaridi = getStat(detMap, 'CopyPaymentID:baridimob');
   const copyRedot = getStat(detMap, 'CopyPaymentID:redotpay');
+  const methodDenom = copyBaridi.uniq + copyRedot.uniq;
 
   const receiptWa = getStat(evMap, 'SendReceiptWhatsApp').uniq;
   const receiptIg = getStat(evMap, 'SendReceiptInstagram').uniq;
@@ -291,6 +370,7 @@ function renderDashboard(stats, view, range) {
     '────────────────────────',
     `👥 <b>الزوار:</b> ${visitors} فريد  (${totalVisits} زيارة)`,
     `📱 <b>الأجهزة:</b> موبايل ${mobilePct} · حاسوب ${desktopPct}`,
+    `📈 <b>التحويل:</b> نسخ <b>${formatPct(copyTotal.uniq, visitors)}</b> · وصل <b>${formatPct(receiptUniq, visitors)}</b> · تواصل <b>${formatPct(cross.contactUniq, visitors)}</b>`,
     '',
     '🎯 <b>مسار التحويل (Funnel):</b>',
     `${makeBar(visitors, visitors)}  <b>${visitors}</b>  دخول للصفحة`,
@@ -300,8 +380,8 @@ function renderDashboard(stats, view, range) {
     `${makeBar(receiptUniq, visitors)}  <b>${receiptUniq}</b>  ضغط إرسال الوصل (${formatPct(receiptUniq, visitors)})`,
     '',
     '💳 <b>تفاصيل نسخ الدفع:</b>',
-    `• BaridiMob RIP: <b>${copyBaridi.uniq}</b>${copyBaridi.total > copyBaridi.uniq ? ` (${copyBaridi.total} مرة)` : ''}`,
-    `• RedotPay ID: <b>${copyRedot.uniq}</b>${copyRedot.total > copyRedot.uniq ? ` (${copyRedot.total} مرة)` : ''}`,
+    `• BaridiMob RIP: <b>${copyBaridi.uniq}</b>${methodDenom > 0 ? ` (${formatPct(copyBaridi.uniq, methodDenom)})` : ''}${copyBaridi.total > copyBaridi.uniq ? ` · ${copyBaridi.total} مرة` : ''}`,
+    `• RedotPay ID: <b>${copyRedot.uniq}</b>${methodDenom > 0 ? ` (${formatPct(copyRedot.uniq, methodDenom)})` : ''}${copyRedot.total > copyRedot.uniq ? ` · ${copyRedot.total} مرة` : ''}`,
     '',
     '💬 <b>التواصل وإرسال الوصل:</b>',
     `• إرسال الوصل: واتساب <b>${receiptWa}</b> · إنستغرام <b>${receiptIg}</b>`,
@@ -385,9 +465,26 @@ async function handleIngest(request, env, ctx) {
   return new Response(null, { status: 204, headers: cors });
 }
 
-async function getOwnerUserId(db) {
-  const row = await db.prepare("SELECT value FROM bot_config WHERE key = 'owner_user_id'").first();
-  return row && row.value ? String(row.value) : null;
+async function getAllowedUserIds(env) {
+  const ids = new Set();
+  const rawList = typeof env.ALLOWED_USER_IDS === 'string' ? env.ALLOWED_USER_IDS : '';
+  for (const part of rawList.split(',')) {
+    const trimmed = part.trim();
+    if (trimmed) ids.add(trimmed);
+  }
+  const row = await env.DB.prepare("SELECT value FROM bot_config WHERE key = 'owner_user_id'").first();
+  if (row && row.value) {
+    const claimed = String(row.value).trim();
+    if (claimed) ids.add(claimed);
+  }
+  return ids;
+}
+
+async function isAuthorizedUser(fromId, allowedIds) {
+  for (const allowedId of allowedIds) {
+    if (await timingSafeEqualStr(fromId, allowedId)) return true;
+  }
+  return false;
 }
 
 async function handleTelegram(request, env) {
@@ -411,9 +508,9 @@ async function handleTelegram(request, env) {
   }
 
   const fromId = String(from.id);
-  let ownerId = await getOwnerUserId(env.DB);
+  let allowedIds = await getAllowedUserIds(env);
 
-  if (!ownerId) {
+  if (allowedIds.size === 0) {
     if (cb) {
       await tgCall(env, 'answerCallbackQuery', {
         callback_query_id: cb.id,
@@ -438,19 +535,19 @@ async function handleTelegram(request, env) {
     await env.DB.prepare("INSERT OR IGNORE INTO bot_config (key, value) VALUES ('owner_user_id', ?1)")
       .bind(fromId)
       .run();
-    ownerId = await getOwnerUserId(env.DB);
-    if (!ownerId || !(await timingSafeEqualStr(fromId, ownerId))) {
+    allowedIds = await getAllowedUserIds(env);
+    if (allowedIds.size === 0 || !(await isAuthorizedUser(fromId, allowedIds))) {
       await tgCall(env, 'sendMessage', { chat_id: chatId, text: '🔒 البوت مفعّل من قبل.' });
       return Response.json({ ok: true });
     }
 
-    console.log(JSON.stringify({ message: 'telegram owner claimed', ownerId }));
+    console.log(JSON.stringify({ message: 'telegram owner claimed', ownerId: fromId }));
     const stats = await queryStats(env.DB, 'today');
     const dash = renderDashboard(stats, 'ov', 'today');
 
     await tgCall(env, 'sendMessage', {
       chat_id: chatId,
-      text: `✅ تم تفعيل بوت إحصائيات <b>KheroWeb</b> لحسابك فقط.\nاضغط <b>📊 الإحصائيات</b> تحت أي وقت باش تشوف الأرقام.`,
+      text: '✅ تم تفعيل بوت إحصائيات <b>KheroWeb</b> لحسابك فقط.\nأزرار <b>📊 الإحصائيات</b> و<b>📈 التحويل</b> راهم مثبّتين تحت أي وقت.',
       parse_mode: 'HTML',
       reply_markup: buildReplyKeyboard()
     });
@@ -463,7 +560,7 @@ async function handleTelegram(request, env) {
     return Response.json({ ok: true });
   }
 
-  const isOwner = await timingSafeEqualStr(fromId, ownerId);
+  const isOwner = await isAuthorizedUser(fromId, allowedIds);
   if (!isOwner) {
     if (cb) {
       await tgCall(env, 'answerCallbackQuery', {
@@ -472,14 +569,17 @@ async function handleTelegram(request, env) {
         show_alert: true
       });
     } else {
-      await tgCall(env, 'sendMessage', { chat_id: chatId, text: '🔒 غير مصرح.' });
+      await tgCall(env, 'sendMessage', {
+        chat_id: chatId,
+        text: '🔒 هذا البوت خاص بصاحب موقع KheroWeb فقط.'
+      });
     }
     return Response.json({ ok: true });
   }
 
   if (cb) {
     const rawData = String(cb.data || '');
-    const m = /^s:(ov|dt):(today|7d|30d|all)$/.exec(rawData);
+    const m = /^s:(ov|cv|dt):(today|7d|30d|all)$/.exec(rawData);
     const view = m ? m[1] : 'ov';
     const range = m ? m[2] : 'today';
     const stats = await queryStats(env.DB, range);
@@ -506,12 +606,15 @@ async function handleTelegram(request, env) {
     return Response.json({ ok: true });
   }
 
+  const text = (msg?.text || '').trim();
+  const initialView =
+    text.startsWith('/conversion') || text.startsWith('/cv') || text.includes('التحويل') ? 'cv' : 'ov';
   const stats = await queryStats(env.DB, 'today');
-  const dash = renderDashboard(stats, 'ov', 'today');
-  if ((msg?.text || '').trim().startsWith('/start')) {
+  const dash = renderDashboard(stats, initialView, 'today');
+  if (text.startsWith('/start')) {
     await tgCall(env, 'sendMessage', {
       chat_id: chatId,
-      text: '👋 أهلاً خيرو! زر <b>📊 الإحصائيات</b> راهو مثبّت تحت ديما.',
+      text: '👋 أهلاً! أزرار <b>📊 الإحصائيات</b> و<b>📈 التحويل</b> راهم مثبّتين تحت ديما.',
       parse_mode: 'HTML',
       reply_markup: buildReplyKeyboard()
     });
