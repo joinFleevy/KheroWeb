@@ -17,17 +17,44 @@
 
   function getTrafficSource() {
     try {
-      const utm = new URLSearchParams(window.location.search).get('utm_source') || '';
-      const raw = (utm || document.referrer || '').toLowerCase();
-      if (!raw) return 'Direct';
-      if (raw.includes('instagram') || raw.includes('ig.me') || raw.includes('l.instagram.com')) return 'Instagram';
-      if (raw.includes('tiktok')) return 'TikTok';
-      if (raw.includes('facebook') || raw.includes('fb.com') || raw.includes('l.facebook.com') || raw.includes('fbclid')) return 'Facebook';
-      if (raw.includes('t.me') || raw.includes('telegram')) return 'Telegram';
-      if (raw.includes('wa.me') || raw.includes('whatsapp')) return 'WhatsApp';
-      if (raw.includes('youtube') || raw.includes('youtu.be')) return 'YouTube';
-      if (raw.includes('google')) return 'Google';
-      return 'Other';
+      const matchPlatform = (val, allowShort) => {
+        if (!val) return '';
+        if (val.includes('instagram') || val.includes('ig.me') || (allowShort && /^ig([_-]|$)/.test(val))) return 'Instagram';
+        if (val.includes('tiktok') || (allowShort && /^tt([_-]|$)/.test(val))) return 'TikTok';
+        if (val.includes('facebook') || val.includes('fb.com') || (allowShort && /^fb([_-]|$)/.test(val))) return 'Facebook';
+        if (val.includes('telegram') || val.includes('t.me') || (allowShort && /^tg([_-]|$)/.test(val))) return 'Telegram';
+        if (val.includes('whatsapp') || val.includes('wa.me') || (allowShort && /^wa([_-]|$)/.test(val))) return 'WhatsApp';
+        if (val.includes('youtube') || val.includes('youtu.be') || (allowShort && /^yt([_-]|$)/.test(val))) return 'YouTube';
+        if (val.includes('google')) return 'Google';
+        return '';
+      };
+
+      const qs = new URLSearchParams(window.location.search);
+      const utm = (qs.get('utm_source') || '').trim().toLowerCase();
+      const ua = (navigator.userAgent || '').toLowerCase();
+
+      if (utm) return matchPlatform(utm, true) || 'Other';
+      if (qs.has('igshid')) return 'Instagram';
+      if (qs.has('ttclid')) return 'TikTok';
+      if (qs.has('gclid')) return 'Google';
+      if (qs.has('fbclid')) return ua.includes('instagram') ? 'Instagram' : 'Facebook';
+
+      let refHost = '';
+      if (document.referrer) {
+        try {
+          const refUrl = new URL(document.referrer);
+          if (refUrl.origin !== window.location.origin) {
+            refHost = refUrl.hostname.toLowerCase();
+          }
+        } catch (_) {}
+      }
+      if (refHost) return matchPlatform(refHost, false) || 'Other';
+
+      if (ua.includes('instagram')) return 'Instagram';
+      if (ua.includes('tiktok') || ua.includes('bytedancewebview') || ua.includes('musical_ly')) return 'TikTok';
+      if (ua.includes('fban') || ua.includes('fbav') || ua.includes('fb_iab')) return 'Facebook';
+      if (ua.includes('telegram')) return 'Telegram';
+      return 'Direct';
     } catch (_) {
       return 'Direct';
     }

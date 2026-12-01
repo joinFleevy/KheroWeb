@@ -4,7 +4,16 @@ const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:4173'
 ]);
 
-const BOT_UA_RE = /(bot|crawler|spider|facebookexternalhit|whatsapp|telegrambot|slackbot|discordbot|linkedinbot|pinterest|preview|headlesschrome|lighthouse)/i;
+const BOT_UA_RE = /(bot|crawler|spider|facebookexternalhit|telegrambot|slackbot|discordbot|linkedinbot|pinterest|preview|headlesschrome|lighthouse)/i;
+
+function isBotUserAgent(ua, isLocalDev = false) {
+  const trimmed = String(ua || '').trim();
+  if (!trimmed) return true;
+  if (isLocalDev && /headlesschrome/i.test(trimmed)) return false;
+  if (BOT_UA_RE.test(trimmed)) return true;
+  if (/^whatsapp\//i.test(trimmed) || (/whatsapp\//i.test(trimmed) && !/mozilla\//i.test(trimmed))) return true;
+  return false;
+}
 
 const ALLOWED_EVENTS = new Set([
   'ViewContent',
@@ -48,7 +57,7 @@ const RANGE_LABELS = {
 };
 
 const FAQ_LABELS = {
-  '0': 'PC ضعيف بزاف، نقدر نطبق؟',
+  '0': 'PC ضعيف بزاف، نقدر نطبق؟ (مفتوح تلقائياً)',
   '1': 'الدورة على البيسي برك ولا التليفون؟',
   '2': 'كيفاش نخلّص وما عنديش كارط؟',
   '3': 'كيفاش ندي الدورة بعد الدفع؟'
@@ -405,14 +414,14 @@ async function tgCall(env, method, payload) {
 
 async function handleIngest(request, env, ctx) {
   const origin = request.headers.get('Origin') || '';
-  if (origin && !ALLOWED_ORIGINS.has(origin)) {
+  if (!ALLOWED_ORIGINS.has(origin)) {
     return new Response(null, { status: 403 });
   }
   const cors = corsHeadersFor(origin);
 
   const ua = request.headers.get('User-Agent') || '';
   const isLocalDev = origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:');
-  if (BOT_UA_RE.test(ua) && !(isLocalDev && /headlesschrome/i.test(ua))) {
+  if (isBotUserAgent(ua, isLocalDev)) {
     return new Response(null, { status: 204, headers: cors });
   }
 
@@ -508,6 +517,10 @@ async function handleTelegram(request, env) {
   }
 
   const fromId = String(from.id);
+  const chatType = msg?.chat?.type || cb?.message?.chat?.type || '';
+  if (chatType !== 'private') {
+    return Response.json({ ok: true });
+  }
   let allowedIds = await getAllowedUserIds(env);
 
   if (allowedIds.size === 0) {
@@ -639,7 +652,7 @@ export default {
       if (url.pathname === '/e') {
         if (request.method === 'OPTIONS') {
           const origin = request.headers.get('Origin') || '';
-          if (origin && !ALLOWED_ORIGINS.has(origin)) {
+          if (!ALLOWED_ORIGINS.has(origin)) {
             return new Response(null, { status: 403 });
           }
           return new Response(null, { status: 204, headers: corsHeadersFor(origin) });
