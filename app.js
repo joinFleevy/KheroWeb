@@ -1,11 +1,61 @@
 (() => {
   'use strict';
 
+  // First-party Cloudflare Worker + D1 Analytics endpoint (public ingest only)
+  const ANALYTICS_URL = 'https://kheroweb-stats.kheroweb.workers.dev/e';
+
   // Ad Pixel IDs: paste Meta Pixel ID or TikTok Pixel ID here when launching campaigns
   const TRACKING = {
     metaPixelId: '',
     tiktokPixelId: ''
   };
+
+  function getDeviceType() {
+    if (window.matchMedia && window.matchMedia('(max-width: 767px)').matches) return 'mobile';
+    return /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '') ? 'mobile' : 'desktop';
+  }
+
+  function getTrafficSource() {
+    try {
+      const utm = new URLSearchParams(window.location.search).get('utm_source') || '';
+      const raw = (utm || document.referrer || '').toLowerCase();
+      if (!raw) return 'Direct';
+      if (raw.includes('instagram') || raw.includes('ig.me') || raw.includes('l.instagram.com')) return 'Instagram';
+      if (raw.includes('tiktok')) return 'TikTok';
+      if (raw.includes('facebook') || raw.includes('fb.com') || raw.includes('l.facebook.com') || raw.includes('fbclid')) return 'Facebook';
+      if (raw.includes('t.me') || raw.includes('telegram')) return 'Telegram';
+      if (raw.includes('wa.me') || raw.includes('whatsapp')) return 'WhatsApp';
+      if (raw.includes('youtube') || raw.includes('youtu.be')) return 'YouTube';
+      if (raw.includes('google')) return 'Google';
+      return 'Other';
+    } catch (_) {
+      return 'Direct';
+    }
+  }
+
+  function sendAnalyticsBeacon(name, params = {}) {
+    if (!ANALYTICS_URL) return;
+    const detail = String(params.detail ?? params.method ?? params.source ?? '').slice(0, 32);
+    const body = JSON.stringify({
+      e: name,
+      d: detail,
+      dev: getDeviceType(),
+      src: getTrafficSource()
+    });
+    try {
+      if (navigator.sendBeacon && navigator.sendBeacon(ANALYTICS_URL, new Blob([body], { type: 'text/plain' }))) {
+        return;
+      }
+      if (typeof fetch === 'function') {
+        fetch(ANALYTICS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body,
+          keepalive: true
+        }).catch(() => {});
+      }
+    } catch (_) {}
+  }
 
   const STANDARD_EVENT_MAP = {
     ViewContent: 'ViewContent',
@@ -82,6 +132,7 @@
   }
 
   function trackEvent(name, params = {}) {
+    sendAnalyticsBeacon(name, params);
     const stdName = STANDARD_EVENT_MAP[name];
     if (TRACKING.metaPixelId.trim() && typeof window.fbq === 'function') {
       if (stdName) window.fbq('track', stdName, params);
@@ -303,7 +354,29 @@
       syncPlayUi(false);
       setLoading(false);
     });
+    const sentMilestones = new Set();
+    function checkVideoMilestones(cur, dur) {
+      if (!hasStarted || !Number.isFinite(dur) || dur <= 0) return;
+      const ratio = cur / dur;
+      for (const m of [25, 50, 75]) {
+        if (ratio >= m / 100 && !sentMilestones.has(m)) {
+          sentMilestones.add(m);
+          trackEvent('VSLMilestone', { detail: String(m) });
+        }
+      }
+      if (ratio >= 0.95 && !sentMilestones.has(100)) {
+        sentMilestones.add(100);
+        trackEvent('VSLMilestone', { detail: '100' });
+      }
+    }
+
     video.addEventListener('ended', () => {
+      for (const m of [25, 50, 75, 100]) {
+        if (hasStarted && !sentMilestones.has(m)) {
+          sentMilestones.add(m);
+          trackEvent('VSLMilestone', { detail: String(m) });
+        }
+      }
       hasStarted = false;
       syncPlayUi(false);
       setLoading(false);
@@ -315,7 +388,11 @@
       syncPlayUi(false);
       if (userInitiated) setError(true);
     });
-    video.addEventListener('timeupdate', () => syncScrubUi(video.currentTime, video.duration));
+    video.addEventListener('timeupdate', () => {
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : VSL_DURATION;
+      syncScrubUi(video.currentTime, dur);
+      checkVideoMilestones(video.currentTime, dur);
+    });
 
     if (frame) {
       frame.addEventListener('keydown', (e) => {
@@ -603,7 +680,7 @@
           el.textContent = cfg.copiedHint;
           el.hidden = false;
         });
-        trackEvent('CopyPaymentID', { method: currentMethod });
+        trackEvent('CopyPaymentID', { method: currentMethod, detail: currentMethod });
         btnTimer = setTimeout(() => {
           setCopiedVisual(false);
           btnTimer = null;
@@ -632,6 +709,7 @@
           el.textContent = 'المتصفح حبس النسخ التلقائي — أبويي مطوّل على الرقم فوق ودير Copier بيدك.';
           el.hidden = false;
         });
+        trackEvent('CopyPaymentID', { method: currentMethod, detail: currentMethod });
         hintTimer = setTimeout(() => {
           statusEls.forEach((el) => {
             el.textContent = '';
@@ -685,6 +763,9 @@
           panel.setAttribute('aria-hidden', String(!nextOpen));
           panel.inert = !nextOpen;
         }
+        if (nextOpen && panelId && panelId.startsWith('faq-ans-')) {
+          trackEvent('FaqOpen', { detail: panelId.slice('faq-ans-'.length) });
+        }
       });
     });
 
@@ -692,7 +773,7 @@
       el.addEventListener('click', () => {
         const eventName = el.getAttribute('data-track-jump');
         const source = el.getAttribute('data-track-source') || 'page';
-        if (eventName) trackEvent(eventName, { source });
+        if (eventName) trackEvent(eventName, { source, detail: source });
       });
     });
 
